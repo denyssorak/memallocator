@@ -15,7 +15,7 @@ typedef struct {
 	size_t size;
 } BlockLabel;
 
-inline void initBlockLabel(BlockLabel *b, size_t newsize) {
+static inline void initBlockLabel(BlockLabel *b, size_t newsize) {
 	b->size = newsize;
 };
 

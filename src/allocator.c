@@ -14,10 +14,17 @@ int initAllocator(Allocator *a, size_t newtotalsize) {
 	a->totalsize = newtotalsize;
 	a->head->size = newtotalsize;
 	a->head->next = NULL;
+
+	int err = pthread_mutex_init(&a->lock, NULL);
+	if (err != 0) {
+		errno = err;
+		return -1;
+	}
+
 	return 0;
 }
 
-void *allocate(Allocator *a, size_t size) {
+static void *internal_allocate(Allocator *a, size_t size) {
 	if (a->totalsize < size + sizeof(BlockLabel)) {
 		// there is not enough space to allocate a block
 		errno = ENOMEM;
@@ -75,8 +82,14 @@ void *allocate(Allocator *a, size_t size) {
 
 	return userPtr;
 }
+void *allocate(Allocator *a, size_t size) {
+	pthread_mutex_lock(&a->lock);
+	void *temp = internal_allocate(a, size);
+	pthread_mutex_unlock(&a->lock);
+	return temp;
+}
 
-void deallocate(Allocator *a, void **mem) {
+static void internal_deallocate(Allocator *a, void **mem) {
 	if (*mem == NULL)
 		return;
 	BlockLabel *label = (BlockLabel *)*mem - 1;
@@ -89,6 +102,11 @@ void deallocate(Allocator *a, void **mem) {
 
 	a->totalsize += size + sizeof(BlockLabel);
 	*mem = NULL;
+}
+void deallocate(Allocator *a, void **mem) {
+	pthread_mutex_lock(&a->lock);
+	internal_deallocate(a, mem);
+	pthread_mutex_unlock(&a->lock);
 }
 
 void merge(Allocator *a, FreeBlock *b) {
@@ -125,7 +143,7 @@ void merge(Allocator *a, FreeBlock *b) {
 				}
 			}
 			b->size += curr->size + sizeof(BlockLabel);
-			prev = curr;
+			prev = b;
 			curr = curr->next;
 		}
 		// now if curr is the block behind b
@@ -171,16 +189,16 @@ void merge(Allocator *a, FreeBlock *b) {
 	return;
 }
 
-void *reallocate(Allocator *a, void **mem, size_t newsize) {
+static void *internal_reallocate(Allocator *a, void **mem, size_t newsize) {
 	// initial checks
 	if (*mem == NULL) {
 		if (newsize <= 0) {
 			return NULL;
 		}
-		return allocate(a, newsize);
+		return internal_allocate(a, newsize);
 	}
 	if (newsize <= 0) {
-		deallocate(a, mem);
+		internal_deallocate(a, mem);
 		return NULL;
 	}
 
@@ -196,7 +214,7 @@ void *reallocate(Allocator *a, void **mem, size_t newsize) {
 
 		// now the ptr that is passed into deallocate()
 		void *leftoverptr = (void *)(leftoverlabel + 1);
-		deallocate(a, &leftoverptr);
+		internal_deallocate(a, &leftoverptr);
 
 		// change the size of the main label to the new size
 		label->size = newsize;
@@ -227,15 +245,21 @@ void *reallocate(Allocator *a, void **mem, size_t newsize) {
 			prev = curr;
 			curr = curr->next;
 		}
-		void *newMem = allocate(a, newsize);
+		void *newMem = internal_allocate(a, newsize);
 		if (newMem == NULL) {
 			return NULL;
 		}
 		memcpy(newMem, *mem, label->size);
-		deallocate(a, mem);
+		internal_deallocate(a, mem);
 		return newMem;
 	}
 	return *mem;
+}
+void *reallocate(Allocator *a, void **mem, size_t newsize) {
+	pthread_mutex_lock(&a->lock);
+	void *temp = internal_reallocate(a, mem, newsize);
+	pthread_mutex_unlock(&a->lock);
+	return temp;
 }
 
 void *callocate(Allocator *a, size_t n, size_t size) {
@@ -250,8 +274,9 @@ void *callocate(Allocator *a, size_t n, size_t size) {
 	}
 
 	size_t total = n * size;
-
-	void *mem = allocate(a, total);
+	pthread_mutex_lock(&a->lock);
+	void *mem = internal_allocate(a, total);
+	pthread_mutex_unlock(&a->lock);
 	if (mem == NULL) {
 		return NULL;
 	}

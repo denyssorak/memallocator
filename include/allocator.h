@@ -2,10 +2,12 @@
 #define ALLOCATOR_H
 
 #include "freeblock.h"
+#include <pthread.h>
 
 typedef struct {
 	size_t totalsize;
 	FreeBlock *head;
+	pthread_mutex_t lock;
 } Allocator;
 
 int initAllocator(Allocator *a, size_t newtotalsize);
