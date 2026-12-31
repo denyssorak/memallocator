@@ -11,5 +11,5 @@ Custom memory allocator written from scratch in C.
  - [x] Reallocate Function (Let the user reallocate memory instead of doing the whole deallocate/allocate cycle)
  - [x] Callocate for allocating memory for multiple elements of size n bytes each
  - [x] Ensure Thread safety
- - [ ] Implement mmap for large allocations
+ - [x] Implement mmap for large allocations
  - [ ] Package as a static/shared library

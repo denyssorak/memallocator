@@ -1,31 +1,8 @@
 #include "../include/allocator.h"
 #include <stdio.h>
-#include <string.h>
 #include <unistd.h>
 
-typedef struct {
-	Allocator *a;
-	int thread_id;
-} ThreadArgs;
-
-void *worker(void *arg) {
-	ThreadArgs *targs = (ThreadArgs *)arg;
-	Allocator *a = targs->a;
-
-	for (size_t i = 0; i < 100000; i++) {
-		void *mem = allocate(a, 32);
-		if (mem == NULL) {
-			fprintf(stderr, "Thread %d: allocation failed on iteration %zu\n", targs->thread_id, i);
-			continue;
-		}
-		char *bytes = (char *)mem;
-		for (size_t j = 0; j < 32; j++) {
-			bytes[j] = (char)(targs->thread_id + 1);
-		}
-		deallocate(a, &mem);
-	}
-	return NULL;
-}
+#define MEM (5 * 1024 * 1024)
 
 int main(void) {
 	Allocator a;
@@ -34,30 +11,25 @@ int main(void) {
 		return 1;
 	}
 
-	size_t before_totalsize = a.totalsize;
-	void *before_head = a.head;
-	printf("Before: totalsize = %zu, head = %p\n", before_totalsize, before_head);
+	printf("head address : %p\n", a.head);
+	int *test = (int *)allocate(&a, MEM);
+	printf("\ntest address : %p\nnew head address : %p\n", test, a.head);
 
-	pthread_t threads[8];
-	ThreadArgs targs[8];
-
-	for (size_t i = 0; i < 8; i++) {
-		targs[i].a = &a;
-		targs[i].thread_id = i;
-		pthread_create(&threads[i], NULL, worker, &targs[i]);
+	for (size_t i = 0; i < 128 / sizeof(int); i++) {
+		test[i] = 7;
 	}
+	printf("\nWrote to memory successfully\n");
 
-	for (size_t i = 0; i < 8; i++) {
-		pthread_join(threads[i], NULL);
+	test = reallocate(&a, (void *)&test, MEM * 2);
+	printf("\ntest address after reallocate : %p\nnew head address : %p\n", test, a.head);
+
+	for (size_t i = 0; i < 128 / sizeof(int) + 16; i++) {
+		printf("%i", test[i]);
 	}
+	printf("\nRead from memory successfully\n");
 
-	printf("After: totalsize = %zu, head = %p\n", a.totalsize, a.head);
-
-	if (a.totalsize == before_totalsize && a.head == before_head) {
-		printf("PASS: allocator returned to its original state.\n");
-	} else {
-		printf("MISMATCH: allocator state differs from the starting state.\n");
-	}
+	deallocate(&a, (void *)&test);
+	printf("\ntest address : %p\n", test);
 
 	return 0;
 }

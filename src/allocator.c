@@ -4,7 +4,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
+
+#define MMAP_THRESHOLD (4 * 1024 * 1024)
 
 int initAllocator(Allocator *a, size_t newtotalsize) {
 	a->head = (FreeBlock *)sbrk(newtotalsize);
@@ -82,10 +85,27 @@ static void *internal_allocate(Allocator *a, size_t size) {
 
 	return userPtr;
 }
+// If the user is asking for memory >= constant threshold of 4MB,
+// we use mmap to allocate it so that we don't take up much of the mem pool
+static void *mmapallocate(size_t size) {
+	BlockLabel *label = mmap(NULL, size + sizeof(BlockLabel), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (label == (void *)-1) {
+		return NULL;
+	}
+	size_t pagesize = (size_t)sysconf(_SC_PAGESIZE);
+	label->size = (((size + sizeof(BlockLabel)) + pagesize - 1) / pagesize) * pagesize;
+	void *userPtr = (void *)((char *)label + sizeof(BlockLabel));
+	return userPtr;
+}
 void *allocate(Allocator *a, size_t size) {
-	pthread_mutex_lock(&a->lock);
-	void *temp = internal_allocate(a, size);
-	pthread_mutex_unlock(&a->lock);
+	void *temp;
+	if (size >= MMAP_THRESHOLD) {
+		temp = mmapallocate(size);
+	} else {
+		pthread_mutex_lock(&a->lock);
+		temp = internal_allocate(a, size);
+		pthread_mutex_unlock(&a->lock);
+	}
 	return temp;
 }
 
@@ -104,9 +124,19 @@ static void internal_deallocate(Allocator *a, void **mem) {
 	*mem = NULL;
 }
 void deallocate(Allocator *a, void **mem) {
-	pthread_mutex_lock(&a->lock);
-	internal_deallocate(a, mem);
-	pthread_mutex_unlock(&a->lock);
+	if (*mem == NULL)
+		return;
+	BlockLabel *label = (BlockLabel *)*mem - 1;
+	if (label->size >= MMAP_THRESHOLD) {
+		if (munmap((void *)label, label->size) == -1) {
+			return;
+		}
+		*mem = NULL;
+	} else {
+		pthread_mutex_lock(&a->lock);
+		internal_deallocate(a, mem);
+		pthread_mutex_unlock(&a->lock);
+	}
 }
 
 void merge(Allocator *a, FreeBlock *b) {
@@ -195,17 +225,59 @@ static void *internal_reallocate(Allocator *a, void **mem, size_t newsize) {
 		if (newsize <= 0) {
 			return NULL;
 		}
-		return internal_allocate(a, newsize);
+		return (newsize >= MMAP_THRESHOLD) ? mmapallocate(newsize) : internal_allocate(a, newsize);
 	}
 	if (newsize <= 0) {
-		internal_deallocate(a, mem);
+		BlockLabel *label = (BlockLabel *)*mem - 1;
+		if (label->size >= MMAP_THRESHOLD) {
+			if (munmap((void *)label, label->size) == -1) {
+				return NULL;
+			}
+			*mem = NULL;
+		} else {
+			internal_deallocate(a, mem);
+		}
 		return NULL;
 	}
 
 	// find the label of the block we are working with
 	BlockLabel *label = (BlockLabel *)*mem - 1;
-	// reallocating less memory
-	if (newsize + sizeof(FreeBlock) <= label->size) {
+	if (newsize >= MMAP_THRESHOLD || label->size >= MMAP_THRESHOLD) {
+		void *newMem;
+		if (newsize >= MMAP_THRESHOLD) {
+			newMem = mmapallocate(newsize);
+		} else {
+			newMem = internal_allocate(a, newsize);
+		}
+
+		if (newMem == NULL) {
+			return NULL;
+		}
+
+		if (label->size >= MMAP_THRESHOLD) {
+			memcpy(newMem, *mem, (label->size - sizeof(BlockLabel) <= newsize) ? label->size - sizeof(BlockLabel) : newsize);
+
+			if (munmap((void *)label, label->size) == -1) {
+				if (newsize >= MMAP_THRESHOLD) {
+					BlockLabel *newLabel = (BlockLabel *)newMem - 1;
+
+					if (munmap((void *)newLabel, newLabel->size) == -1) {
+						return newMem;
+					}
+				} else {
+					internal_deallocate(a, &newMem);
+				}
+				return NULL;
+			}
+			*mem = NULL;
+		} else {
+			memcpy(newMem, *mem, (label->size <= newsize) ? label->size : newsize);
+			internal_deallocate(a, mem);
+		}
+
+		return newMem;
+
+	} else if (newsize + sizeof(FreeBlock) <= label->size) {
 		// calculate the leftover size
 		size_t leftover = label->size - newsize - sizeof(BlockLabel);
 		// create a label for the left over so we can simply pass it into deallocate()
@@ -220,6 +292,7 @@ static void *internal_reallocate(Allocator *a, void **mem, size_t newsize) {
 		label->size = newsize;
 		// return the ptr
 		return *mem;
+
 	} else if (newsize > label->size) {
 		// find what is located right after this block
 		FreeBlock *curr = a->head;
@@ -274,9 +347,7 @@ void *callocate(Allocator *a, size_t n, size_t size) {
 	}
 
 	size_t total = n * size;
-	pthread_mutex_lock(&a->lock);
-	void *mem = internal_allocate(a, total);
-	pthread_mutex_unlock(&a->lock);
+	void *mem = allocate(a, total);
 	if (mem == NULL) {
 		return NULL;
 	}
